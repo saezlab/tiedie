@@ -1,171 +1,151 @@
 import sys
-import operator
+import math
+
+import numpy as np
 
 from .util import connected_subnets, map_ugraph_to_network
 
 
-def min(vals):
-    """Get minimum value from a list."""
-    min = vals[0]
-    for v in vals:
-        if v < min:
-            min = v
-
-    return min
-
-
 def get_product(diffused):
-    """Compute product of heat values across diffused vectors."""
-    gene_scores = {}
-    for file in diffused:
-        # a hash of hashes: file is the index
-        for gene, heat in diffused[file].items():
-            if gene not in gene_scores:
-                gene_scores[gene] = []
-            gene_scores[gene].append(heat)
+    """Compute product of heat values across all diffused sets.
+
+    Genes missing from any input set are treated as having heat ``0.0``.
+    """
+    if not diffused:
+        return {}
+
+    all_genes = set()
+    for heats in diffused.values():
+        all_genes.update(heats.keys())
 
     gene_products = {}
-    for gene in gene_scores:
-        product = 1
-        for v in gene_scores[gene]:
-            product *= v
+    for gene in all_genes:
+        product = 1.0
+        for heats in diffused.values():
+            if gene not in heats:
+                product = 0.0
+                break
+            product *= float(heats[gene])
         gene_products[gene] = product
 
     return gene_products
 
 
 def get_min_heats(consider_top, diffused):
-    """Gets the minimum heats for all genes, from a number of diffused heat vectors.
+    """Return the minimum among the top ``consider_top`` heats per gene.
 
-    Input:
-        diffused = { 'set':{'gene1':heat1, 'gene2':...}
+    Missing entries in any diffused set are treated as ``0.0``.
+
+    Args:
+        consider_top: Number of top diffused sets to consider (``>= 1``).
+        diffused: Dict ``{set_name: {gene: heat}}``.
 
     Returns:
-        A minimum-heat vector over all genes
-
+        Dict mapping each gene to the minimum of its top ``consider_top`` heats.
     """
+    if consider_top <= 0:
+        raise ValueError(f'consider_top must be >= 1, got {consider_top}')
+    if not diffused:
+        return {}
 
-    gene_scores = {}
-    for file in diffused:
-        # a hash of hashes: file is the index
-        for gene, heat in diffused[file].items():
-            if gene not in gene_scores:
-                gene_scores[gene] = []
-            gene_scores[gene].append(heat)
+    n_sets = len(diffused)
+    k = min(int(consider_top), n_sets)
+    all_genes = set()
+    for heats in diffused.values():
+        all_genes.update(heats.keys())
 
     min_gene_values = {}
-    for gene in gene_scores:
-        values = gene_scores[gene]
-        # get the top X
-        min_gene_values[gene] = min(
-            sorted(values, reverse=True)[0:consider_top]
-        )
+    for gene in all_genes:
+        values = [float(heats.get(gene, 0.0)) for heats in diffused.values()]
+        values.sort(reverse=True)
+        min_gene_values[gene] = values[k - 1]
 
     return min_gene_values
 
 
 def get_max_heats(consider_top, diffused):
-    """Gets the maximum heats for all genes, from a number of diffused heat vectors.
+    """Return the maximum heat per gene across all diffused sets (union statistic).
 
-    Input:
-        diffused = { 'set':{'gene1':heat1, 'gene2':...}
+    Missing entries in any diffused set are treated as ``0.0``.
+
+    Args:
+        consider_top: Retained for API symmetry with ``get_min_heats`` (must be ``>= 1``).
+        diffused: Dict ``{set_name: {gene: heat}}``.
 
     Returns:
-        A minimum-heat vector over all genes
-
+        Dict mapping each gene to its global maximum heat across all sets.
     """
+    if consider_top <= 0:
+        raise ValueError(f'consider_top must be >= 1, got {consider_top}')
+    if not diffused:
+        return {}
 
-    gene_scores = {}
-    for file in diffused:
-        # a hash of hashes: file is the index
-        for gene, heat in diffused[file].items():
-            if gene not in gene_scores:
-                gene_scores[gene] = []
-            gene_scores[gene].append(heat)
+    all_genes = set()
+    for heats in diffused.values():
+        all_genes.update(heats.keys())
 
-    max_gene_values = {}
-    for gene in gene_scores:
-        values = gene_scores[gene]
-        # get the top X
-        max_gene_values[gene] = max(
-            sorted(values, reverse=True)[0:consider_top]
-        )
-
-    return max_gene_values
+    return {
+        gene: max(float(heats.get(gene, 0.0)) for heats in diffused.values())
+        for gene in all_genes
+    }
 
 
 def extract_subnetwork(
     network, input_heats, diffused_heats, size_control, opts
 ):
-    """Generate a spanning subnetwork from input heats and diffused heats.
+    """Generate a spanning subnetwork from multiple input and diffused heat sets.
+
+    Uses exact O(N) scale-invariant Quickselect thresholding without hardcoded
+    epsilons.
 
     Args:
-        network: Dict mapping source nodes to sets of (interaction, target) tuples.
-        input_heats: Dict of input heat sets by name (e.g., 'source', 'target').
+        network: Dict mapping source nodes to sets of ``(interaction, target)`` tuples.
+        input_heats: Dict of input heat sets by name (e.g., ``'source'``, ``'target'``).
         diffused_heats: Dict of diffused heat values by input set name.
         size_control: Size control factor for linker cutoff.
         opts: Additional options dict.
 
     Returns:
-        Tuple of (subnetwork, node_set, linker_heats, linker_cutoff).
-
-    Example:
-        ```python
-        input_heats = {
-            'source': {'s1': 0.01, 's2': 0.5},
-            'target': {'e1': 0.49}
-        }
-        diffused_heats = {
-            'source': {'s1': 0.05, 's2': 0.4},
-            'target': {'e1': 0.4, 't2': 0.3, 't1': 0.1}
-        }
-        network = {
-            's1': {('-t>', 't1')},
-            's2': {('-t>', 't2')},
-            't2': {('-t>', 'e1')}
-        }
-        subnet, nodes, heats, cutoff = extract_subnetwork(
-            network, input_heats, diffused_heats, 0.25, {}
-        )
-        ```
+        Tuple of ``(subnetwork, node_set, linker_heats, linker_cutoff)``.
     """
-
-    linker_cutoff = None
-    linker_scores = None
-
-    # get linker heats as a function of input sets
     consider = len(input_heats)
-
     linker_heats = get_min_heats(consider, diffused_heats)
-    # linker_heats = get_product(diffused_heats)
-
-    EPSILON = 0.0001
-    linker_cutoff = None
-    score = None
-    linkers = set()
-    linker_scores = {}
-    for l, h in sorted(
-        linker_heats.items(), key=operator.itemgetter(1), reverse=True
-    ):
-        c = h - EPSILON
-        score, size_frac = linker_score(
-            input_heats, linker_heats, c, size_control
-        )
-        linker_cutoff = c
-        linkers.add(l)
-        linker_scores[l] = h
-        if size_frac > 1:
-            break
 
     input_genes = set()
-    for input in input_heats:
-        input_genes = input_genes.union(input_heats[input].keys())
-    # set of input heats
-    ugraph = None
-    # USE LINKER GENES AND INPUT GENES
-    active_nodes = set(linkers)
-    active_nodes = active_nodes.union(input_genes)
-    ugraph = connected_subnets(network, active_nodes)
+    for heats in input_heats.values():
+        input_genes.update(heats.keys())
+
+    if size_control <= 0 or not input_genes:
+        linker_cutoff = float('inf')
+        linkers = set()
+    else:
+        non_input_vals = np.fromiter(
+            (float(h) for g, h in linker_heats.items() if g not in input_genes),
+            dtype=np.float64,
+        )
+        non_input_vals = non_input_vals[
+            np.isfinite(non_input_vals) & (non_input_vals > 0.0)
+        ]
+        if non_input_vals.size == 0:
+            linker_cutoff = float('inf')
+            linkers = set()
+        else:
+            k = int(math.floor(size_control * len(input_genes))) + 1
+            idx = max(0, non_input_vals.size - k)
+            linker_cutoff = float(np.partition(non_input_vals, idx)[idx])
+            linkers = {
+                gene
+                for gene, heat in linker_heats.items()
+                if heat >= linker_cutoff
+            }
+
+    active_nodes = linkers | input_genes
+    seed_sets = (
+        tuple(set(heats.keys()) for heats in input_heats.values())
+        if len(input_heats) >= 2
+        else None
+    )
+    ugraph = connected_subnets(network, active_nodes, seed_sets=seed_sets)
     if len(ugraph) == 0:
         sys.stderr.write(
             "Couldn't find any linking graph at this size setting!\n"
@@ -173,43 +153,42 @@ def extract_subnetwork(
     subnet_soln = map_ugraph_to_network(ugraph, network)
 
     subnet_soln_nodes = set()
-    for s in subnet_soln:
+    for s, targets in subnet_soln.items():
         subnet_soln_nodes.add(s)
-        for i, t in subnet_soln[s]:
+        for _i, t in targets:
             subnet_soln_nodes.add(t)
 
     return (subnet_soln, subnet_soln_nodes, linker_heats, linker_cutoff)
 
 
-def linker_score(input_heats, min_heats, cutoff, size):
-    """Get linkers greater than this cutoff according to reverse-sorted list.
-    This version takes an arbitrary number of inputs.
+def linker_score(input_heats, min_heats, cutoff, size, max_heats=None):
+    """Compute relevance score and relative linker fraction at ``cutoff``.
 
-    Inputs:
-        input_heats: a dictionary of an arbitrary number of input heat sets.
-        min_heats: pre-processed 'linker' heat values according to any particular
-        linker function.
+    Args:
+        input_heats: Dict of input heat sets by name.
+        min_heats: Dict mapping nodes to minimum/combined linker heats.
+        cutoff: Inclusive heat threshold (``>= cutoff``).
+        size: Relative linker set size factor.
+        max_heats: Optional dict mapping nodes to maximum diffused heat across
+            input sets so the denominator uses the true union ``|R_1 U ... U R_k|``.
+
+    Returns:
+        Tuple ``(score, size_frac)``.
     """
-
-    # get the set of all input genes
     all_inputs = set()
-    for name in input_heats:
-        all_inputs = all_inputs.union(input_heats[name].keys())
+    for heats in input_heats.values():
+        all_inputs.update(heats.keys())
 
-    # generate the set of linker genes according to the supplied heat cutoff.
-    all_linkers = set()
-    for gene, heat in sorted(
-        min_heats.items(), key=operator.itemgetter(1), reverse=True
-    ):
-        if heat < cutoff:
-            break
-        all_linkers.add(gene)
+    all_linkers = {gene for gene, heat in min_heats.items() if heat >= cutoff}
+    connecting = all_linkers - all_inputs
 
-    # generate the exclusive 'connecting' set of linker/non-input genes
-    # and score based on the fractional criterion
-    connecting = all_linkers.difference(all_inputs)
-    score = len(connecting) / float(len(all_linkers))
-    # the relative size of the connecting genes, compared to the input set sizes
-    size_frac = (len(connecting) / float(len(all_inputs))) / float(size)
+    if max_heats is not None:
+        union_size = sum(1 for heat in max_heats.values() if heat >= cutoff)
+    else:
+        union_size = len(all_linkers)
+
+    score = (len(connecting) / float(union_size)) if union_size > 0 else 0.0
+    denom = float(len(all_inputs)) * float(size)
+    size_frac = (len(connecting) / denom) if denom > 0 else 0.0
 
     return (score, size_frac)

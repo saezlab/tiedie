@@ -2,72 +2,77 @@ import numpy as np
 
 
 class ProbDistance:
-    """
-    Holds functions for various distance metrics between probability vectors
-    including symmetric and non-symmetric measures.
-    """
+    """Distance metrics between probability / heat vectors."""
 
     @staticmethod
     def get_symmetric_measure(v1, v2, measure='kl_div', symmetric=True):
-        """
-        Inputs:
-            v1: first hash-key/value probability vector
-            v2: second hash-key/value probability vector
-            measure: distance metric
-            symmetric: True if the symmetric version of a measure is required
+        """Compute a (symmetric or asymmetric) distance between two heat dicts.
 
-        Outputs:
-            Floating-point value of distance
+        Args:
+            v1: First dict mapping labels to non-negative numeric values.
+            v2: Second dict mapping labels to non-negative numeric values.
+            measure: Distance metric name (currently only ``'kl_div'``).
+            symmetric: If ``True``, return the Jensen-style symmetrized KL
+                ``(KL(v1 || v2) + KL(v2 || v1)) / 2``.
 
-        Kullback Lieber Divergence is the only supported measure at this point
-        no immediate plans for future measures
+        Returns:
+            Non-negative floating-point distance.
         """
         if measure == 'kl_div' and symmetric:
             return ProbDistance.get_sym_kl_div(v1, v2)
-        elif measure == 'kl_div' and not symmetric:
+        if measure == 'kl_div' and not symmetric:
             return ProbDistance.get_kl_div(v1, v2)
-        else:
-            raise Exception('Error, method ' + measure + ' not yet implemented')
+        raise NotImplementedError(f'Method {measure!r} is not implemented')
 
     @staticmethod
     def get_sym_kl_div(v1, v2):
-        """
-        <Development module> Get the symmetric Kullback-Leibler divergence between input vectors.
-        """
-        return (
+        """Return the symmetric Kullback-Leibler divergence ``(KL(v1||v2) + KL(v2||v1)) / 2``."""
+        return 0.5 * (
             ProbDistance.get_kl_div(v1, v2) + ProbDistance.get_kl_div(v2, v1)
-        ) / 2
+        )
 
     @staticmethod
-    def get_kl_div(v1, v2):
+    def get_kl_div(v1, v2, epsilon=1e-5):
+        """Compute scale-invariant Kullback-Leibler divergence ``KL(v1 || v2)`` in O(N).
+
+        Normalizes each vector to a probability distribution first (so results
+        are invariant to heat scaling such as PageRank vs. TieDIE heat scale),
+        then applies Laplace smoothing ``epsilon`` before computing
+        ``sum(p * log(p / q))``.
+
+        Args:
+            v1: First heat/probability dict.
+            v2: Second heat/probability dict.
+            epsilon: Positive smoothing pseudo-count (default: ``1e-5``).
+
+        Returns:
+            Non-negative float KL divergence in nats.
         """
-        <Development module> Get the Kullback-Leibler divergence between input vectors,
-        which typically represent diffused heat values.
-        Input:
-            2 diffused heat vectors
-        Output:
-            (float) The KL-divergence metric between vectors
-        """
+        keys = list(set(v1) | set(v2))
+        if not keys:
+            return 0.0
 
-        # convert values to ordered array
-        arry1 = []
-        arry2 = []
-        for key in v1:
-            arry1.append(float(v1[key]))
-            arry2.append(float(v2[key]))
+        eps = float(epsilon)
+        a1 = np.fromiter(
+            (float(v1.get(k, 0.0)) for k in keys),
+            dtype=np.float64,
+            count=len(keys),
+        )
+        a2 = np.fromiter(
+            (float(v2.get(k, 0.0)) for k in keys),
+            dtype=np.float64,
+            count=len(keys),
+        )
 
-        # normalize both vectors, adding an epsilon (pseudo-count) value for zero-values
-        EPSILON = 0.00001
-        norm_arry1 = [
-            a + EPSILON / (sum(arry1) + len(arry1) * EPSILON) for a in arry1
-        ]
-        norm_arry2 = [
-            a + EPSILON / (sum(arry2) + len(arry2) * EPSILON) for a in arry2
-        ]
+        s1 = float(a1.sum())
+        s2 = float(a2.sum())
+        p = (a1 / s1) if s1 > 0.0 else np.zeros_like(a1)
+        q = (a2 / s2) if s2 > 0.0 else np.zeros_like(a2)
 
-        # calculate the KL-Div
-        div_sum = 0
-        for i in range(0, len(norm_arry1)):
-            div_sum += np.log(norm_arry1[i] / norm_arry2[i]) * norm_arry1[i]
+        p = p + eps
+        p /= p.sum()
+        q = q + eps
+        q /= q.sum()
 
-        return div_sum
+        div = float(np.sum(p * np.log(p / q)))
+        return max(0.0, div)

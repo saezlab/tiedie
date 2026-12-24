@@ -16,8 +16,11 @@ Outputs:
 """
 
 import os
+import re
 import sys
 import argparse
+
+import numpy as np
 
 from .ppr import PprDiffuser
 from .util import (
@@ -36,11 +39,48 @@ from .util import (
     get_network_nodes,
     find_linker_cutoff,
     map_ugraph_to_network,
+    find_linker_cutoff_batch,
+    compute_backward_distances,
 )
 from .kernel import Kernel
 from .permute import NetBalancedPermuter
 from .master_reg import ActivityScores
 from .kernel_scipy import ScipyKernel
+
+
+_UNSAFE_FILENAME_RE = re.compile(r'[^A-Za-z0-9._-]+')
+
+
+def _sanitize_filename(name):
+    """Sanitize a biological node name for safe use as a single filename."""
+    sanitized = _UNSAFE_FILENAME_RE.sub('_', name).strip('._')
+    return sanitized or 'node'
+
+
+def _score_at_cutoff(
+    up_heats, down_heats, up_heats_diffused, down_heats_diffused, cutoff
+):
+    """Compute relevance score ``|connecting| / |R_s U R_t|`` at a fixed cutoff."""
+    input_union = set(up_heats) | set(down_heats)
+    f1 = {n for n, h in up_heats_diffused.items() if h >= cutoff}
+    f2 = {n for n, h in down_heats_diffused.items() if h >= cutoff}
+    union = f1 | f2
+    if not union:
+        return 0.0
+    connecting = (f1 & f2) - input_union
+    return len(connecting) / float(len(union))
+
+
+def _score_batch_at_cutoff(H_up, h_down, up_masks, down_mask, cutoff):
+    """Vectorized relevance score at a fixed cutoff across ``P`` permutations."""
+    m = np.minimum(H_up, h_down[:, None])
+    M = np.maximum(H_up, h_down[:, None])
+    non_input = ~(up_masks | down_mask[:, None])
+    conn = np.count_nonzero((m >= cutoff) & non_input, axis=0)
+    union = np.count_nonzero(M >= cutoff, axis=0)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        scores = np.where(union > 0, conn / union.astype(np.float64), 0.0)
+    return scores
 
 
 def extract_subnetwork(
@@ -58,26 +98,28 @@ def extract_subnetwork(
     and size control cutoff.
 
     Args:
-        up_heats: upstream heats
-        down_heats: downstream heats
-        up_heats_diffused: diffused upstream heats
-        down_heats_diffused: diffused downstream heats
-        size_control: size control factor
-        set_alpha: optional linker cutoff override
-        network: parsed network
-        use_pcst: use Prize-Collecting Steiner Tree formulation
-        network_file: path to network file (required if use_pcst=True)
+        up_heats: Upstream heats dict.
+        down_heats: Downstream heats dict.
+        up_heats_diffused: Diffused upstream heats dict.
+        down_heats_diffused: Diffused downstream heats dict.
+        size_control: Size control factor.
+        set_alpha: Optional fixed linker cutoff override.
+        network: Parsed directed network dict.
+        use_pcst: Use Prize-Collecting Steiner Tree formulation.
+        network_file: Path to network file (legacy parameter).
 
     Returns:
-        Tuple of (spanning network, nodes in network, alpha score, linker scores)
+        Tuple of ``(spanning network, nodes in network, alpha score, linker scores)``.
     """
-
-    linker_cutoff = None
-    alpha_score = None
-
-    if set_alpha:
-        alpha_score = None
+    if set_alpha is not None:
         linker_cutoff = float(set_alpha)
+        alpha_score = _score_at_cutoff(
+            up_heats,
+            down_heats,
+            up_heats_diffused,
+            down_heats_diffused,
+            linker_cutoff,
+        )
     else:
         linker_cutoff, alpha_score = find_linker_cutoff(
             up_heats,
@@ -93,28 +135,28 @@ def extract_subnetwork(
         linker_cutoff,
     )
 
-    ugraph = None
-
     if use_pcst:
         ugraph = run_pcst(up_heats, down_heats, linker_nodes, network_file)
     else:
-        nodes = set(up_heats).union(set(down_heats)).union(set(linker_nodes))
-        ugraph = connected_subnets(network, nodes)
+        nodes = set(up_heats) | set(down_heats) | set(linker_nodes)
+        ugraph = connected_subnets(
+            network,
+            nodes,
+            seed_sets=(set(up_heats), set(down_heats)),
+        )
 
     if len(ugraph) == 0:
         sys.stderr.write(
             "Couldn't find any linking graph at this size setting!\n"
         )
-        return (None, None, None, None)
+        return (None, None, alpha_score, linker_scores)
 
     subnet_soln = map_ugraph_to_network(ugraph, network)
 
     subnet_soln_nodes = set()
-
-    for s in subnet_soln:
+    for s, targets in subnet_soln.items():
         subnet_soln_nodes.add(s)
-
-        for i, t in subnet_soln[s]:
+        for _i, t in targets:
             subnet_soln_nodes.add(t)
 
     return (subnet_soln, subnet_soln_nodes, alpha_score, linker_scores)
@@ -128,24 +170,26 @@ def find_consistent_paths(
     search_depth,
     output=True,
 ):
-    """Filter the heat-generated network by searching for all directed paths
-    from each source to each target gene.
+    """Filter the heat-generated network by searching for all sign-consistent
+    directed paths from each source to each target gene.
 
     Args:
-        up_signs: hash with up/down signs for each upstream node
-        down_signs: hash with up/down signs for each downstream node
-        search_network: heat derived subnetwork for DFS
-        output_folder: write output networks under this directory
-        search_depth: maximum search depth
-        output: flag to write output to the specified folder
+        up_signs: Dict with ``+``/``-`` signs for each upstream node.
+        down_signs: Dict with ``+``/``-`` signs for each downstream node.
+        search_network: Heat-derived directed subnetwork for DFS.
+        output_folder: Directory for output ``.cn.sif`` files.
+        search_depth: Maximum path depth.
+        output: Whether to write output files to ``output_folder``.
 
     Returns:
-        Tuple of (TP count, FP count, validated edge list)
+        Tuple of ``(TP count, FP count, validated edge set)``.
     """
-
     gene_states, t_states = classify_state(up_signs, down_signs)
     validated = set()
     down_set = set(down_signs.keys())
+    bwd_dist = compute_backward_distances(
+        search_network, down_set, search_depth, target_signs=t_states
+    )
     TP = 0
     FP = 0
 
@@ -168,26 +212,25 @@ def find_consistent_paths(
             truePaths,
             falsePaths,
             False,
+            visited={source},
+            bwd_dist=bwd_dist,
         )
 
-        for edge in edges_this_source:
-            validated.add(edge)
-
+        validated.update(edges_this_source)
         TP += len(truePaths)
         FP += len(falsePaths)
 
         if output:
-            out_file = output_folder + '/' + source + '.cn.sif'
+            safe_name = _sanitize_filename(source)
+            out_file = os.path.join(output_folder, f'{safe_name}.cn.sif')
             sys.stderr.write(
-                'Writing Single Causal Neighborhood to ' + out_file + '\n'
+                f'Writing Single Causal Neighborhood to {out_file}\n'
             )
             write_el(edges_this_source, source, down_set, out_file)
 
     if output:
-        out_file = output_folder + '/tiedie.cn.sif'
-        sys.stderr.write(
-            'Writing Full Causal Neighborhood to ' + out_file + '\n'
-        )
+        out_file = os.path.join(output_folder, 'tiedie.cn.sif')
+        sys.stderr.write(f'Writing Full Causal Neighborhood to {out_file}\n')
         write_el(validated, 'ALL', down_set, out_file)
 
     return (TP, FP, validated)
@@ -198,7 +241,6 @@ def score_subnet(subnet_soln_nodes, up_heats, down_heats, report_fh):
     source and target sets while penalizing for the number of linker nodes
     needed to connect them.
     """
-
     S = set(up_heats.keys())
     T = set(down_heats.keys())
     C = subnet_soln_nodes.difference(S).difference(T)
@@ -206,37 +248,20 @@ def score_subnet(subnet_soln_nodes, up_heats, down_heats, report_fh):
     Sr = S.intersection(subnet_soln_nodes)
     Tr = T.intersection(subnet_soln_nodes)
     PENALTY_CONST = 0.1
-    penalty = (float(len(C)) / len(U)) * PENALTY_CONST
-    score = (
-        float(len(Sr)) / (len(S) * 2) + float(len(Tr)) / (len(T) * 2) - penalty
-    )
+    penalty = (float(len(C)) / len(U)) * PENALTY_CONST if U else 0.0
+    s_cov = (float(len(Sr)) / len(S)) if S else 0.0
+    t_cov = (float(len(Tr)) / len(T)) if T else 0.0
+    score = s_cov / 2.0 + t_cov / 2.0 - penalty
 
-    report_fh.write(
-        str(float(len(Sr)) / len(S))
-        + '\t'
-        + 'of source nodes'
-        + str(len(Sr))
-        + ' out of '
-        + str(len(S))
-        + '\n'
-    )
-    report_fh.write(
-        str(float(len(Tr)) / len(T))
-        + '\t'
-        + 'of target nodes'
-        + str(len(Tr))
-        + ' out of '
-        + str(len(T))
-        + '\n'
-    )
-    report_fh.write('And ' + str(len(C)) + ' connecting nodes\n')
+    report_fh.write(f'{s_cov}\tof source nodes {len(Sr)} out of {len(S)}\n')
+    report_fh.write(f'{t_cov}\tof target nodes {len(Tr)} out of {len(T)}\n')
+    report_fh.write(f'And {len(C)} connecting nodes\n')
 
     return score
 
 
 def create_parser():
     """Create argument parser for TieDIE CLI."""
-
     parser = argparse.ArgumentParser(
         description='TieDIE: Tied Diffusion for Network Discovery',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -278,7 +303,9 @@ def create_parser():
     parser.add_argument(
         '-a',
         '--alpha',
-        help='Linker cutoff (overrides size factor)',
+        type=float,
+        default=None,
+        help='Fixed linker heat cutoff (overrides size factor)',
     )
     parser.add_argument(
         '-c',
@@ -295,6 +322,12 @@ def create_parser():
         help='Number of random permutations (default: 1000)',
     )
     parser.add_argument(
+        '--seed',
+        type=int,
+        default=None,
+        help='Random seed for reproducible permutation testing',
+    )
+    parser.add_argument(
         '-m',
         '--min_hub',
         type=int,
@@ -308,7 +341,7 @@ def create_parser():
     parser.add_argument(
         '--pcst',
         action='store_true',
-        help='Use Prize-Collecting Steiner Tree formulation',
+        help='Use Prize-Collecting Steiner Tree formulation (not currently supported)',
     )
     parser.add_argument(
         '--output_folder',
@@ -321,7 +354,6 @@ def create_parser():
 
 def main(args=None):
     """Main entry point for TieDIE CLI."""
-
     parser = create_parser()
     opts = parser.parse_args(args)
 
@@ -335,51 +367,63 @@ def main(args=None):
     if opts.d_expr and not opts.min_hub:
         parser.error('--min_hub required when using --d_expr')
 
-    if opts.kernel is None:
-        sys.stderr.write(
-            'Warning: No kernel file supplied, will use SCIPY to compute '
-            'the matrix exponential, t=0.1...\n'
+    if opts.pcst:
+        parser.error(
+            '--pcst is not supported in TieDIE v2 (legacy R/BioNet span.R '
+            'was removed in the pure-Python port).'
         )
 
-    # Parse network
+    if opts.permute < 0:
+        parser.error('--permute must be >= 0')
+
+    if opts.kernel is None and not opts.pagerank:
+        sys.stderr.write(
+            'Warning: No kernel file supplied, will use SCIPY to compute '
+            'heat diffusion, t=0.1...\n'
+        )
+
+    # Parse network once
     sys.stderr.write('Parsing Network File..\n')
     network = parse_net(opts.network)
     network_nodes = get_network_nodes(network)
 
     # Parse upstream heats
     up_heats, up_signs = parse_heats(opts.up_heats, network_nodes)
+    if not up_heats:
+        sys.stderr.write(
+            'Error: no upstream heat nodes matched the supplied network!\n'
+        )
+        sys.exit(1)
     up_heats = normalize_heats(up_heats)
 
     # Parse or compute downstream heats
-    down_heats = None
-    down_signs = None
-
     if opts.d_expr:
-        down_heats = ActivityScores.findRegulators(
+        raw_down = ActivityScores.find_regulators(
             network,
             opts.d_expr,
             min_hub=opts.min_hub,
+            seed=opts.seed,
         )
         down_signs = {}
-
-        for g, h in down_heats.items():
-            if h < 0:
-                down_signs[g] = '-'
-            else:
-                down_signs[g] = '+'
-
+        down_heats = {}
+        for g, h in raw_down.items():
+            if g not in network_nodes:
+                continue
+            down_signs[g] = '-' if h < 0 else '+'
             down_heats[g] = abs(h)
-
     else:
         down_heats, down_signs = parse_heats(opts.down_heats, network_nodes)
 
+    if not down_heats:
+        sys.stderr.write(
+            'Error: no downstream heat nodes matched the supplied network!\n'
+        )
+        sys.exit(1)
     down_heats = normalize_heats(down_heats)
 
-    # Create output folder
+    # Create output folder (supports nested paths)
     output_folder = opts.output_folder
-
-    if not os.path.exists(output_folder):
-        os.mkdir(output_folder)
+    os.makedirs(output_folder, exist_ok=True)
 
     # Create diffuser
     if opts.pagerank:
@@ -389,13 +433,12 @@ def main(args=None):
         diffuser = Kernel(opts.kernel)
     else:
         sys.stderr.write(
-            'Using SCIPY to compute the matrix exponential, t=0.1...\n'
+            'Using SCIPY sparse matrix exponential action, t=0.1...\n'
         )
-        diffuser = ScipyKernel(opts.network)
+        diffuser = ScipyKernel(network)
 
     # Validate kernel labels match network
     k_labels = diffuser.get_labels()
-
     if len(network_nodes) != len(k_labels) or len(
         network_nodes.intersection(k_labels)
     ) != len(k_labels):
@@ -425,20 +468,26 @@ def main(args=None):
         )
     )
 
+    if not subnet_soln:
+        report_file = os.path.join(output_folder, 'report.txt')
+        with open(report_file, 'w') as report_fh:
+            report_fh.write(
+                'No linking subnetwork found at the requested threshold.\n'
+            )
+        return
+
     # Generate linker stats
     out_degrees = get_out_degrees(subnet_soln)
-    sys.stderr.write(
-        'Writing network node stats to ' + output_folder + '/node.stats\n'
-    )
-    out_file = output_folder + '/node.stats'
+    out_file = os.path.join(output_folder, 'node.stats')
+    sys.stderr.write(f'Writing network node stats to {out_file}\n')
 
     with open(out_file, 'w') as out:
         out.write('NODE\tCONNECTING\tMIN_HEAT\tOUT_DEGREE\n')
         node_types = {}
 
-        for node in subnet_soln_nodes:
-            out_deg = out_degrees[node]
-            linker_heat = linker_scores[node]
+        for node in sorted(subnet_soln_nodes):
+            out_deg = out_degrees.get(node, 0)
+            linker_heat = linker_scores.get(node, 0.0)
             connecting = '0'
 
             if node in up_heats:
@@ -457,15 +506,25 @@ def main(args=None):
             )
 
     # Write Cytoscape files
-    write_na_file(output_folder + '/node_types.NA', node_types, 'NodeTypes')
-    write_na_file(output_folder + '/heats.NA', linker_scores, 'LinkerHeats')
+    write_na_file(
+        os.path.join(output_folder, 'node_types.NA'), node_types, 'NodeTypes'
+    )
+    write_na_file(
+        os.path.join(output_folder, 'heats.NA'), linker_scores, 'LinkerHeats'
+    )
 
     # Write network
-    sys.stderr.write('Writing ' + output_folder + '/tiedie.sif result\n')
-    write_network(subnet_soln, output_folder + '/tiedie.sif')
+    tiedie_sif = os.path.join(output_folder, 'tiedie.sif')
+    sys.stderr.write(f'Writing {tiedie_sif} result\n')
+    write_network(subnet_soln, tiedie_sif)
 
     # Find consistent paths
-    TP, FP, validated = find_consistent_paths(
+    if not up_signs or not down_signs:
+        sys.stderr.write(
+            'Warning: missing +/- signs in upstream or downstream heat files; '
+            'causal path filtering (tiedie.cn.sif) will be empty.\n'
+        )
+    find_consistent_paths(
         up_signs,
         down_signs,
         subnet_soln,
@@ -474,63 +533,71 @@ def main(args=None):
         output=True,
     )
 
-    # Write report
-    report_file = output_folder + '/report.txt'
-
+    # Write report and run cache-tiled chunked permutation test (O(N) peak RAM)
+    report_file = os.path.join(output_folder, 'report.txt')
     with open(report_file, 'w') as report_fh:
         sys.stderr.write(
-            'Writing Report to ' + report_file + ' :compactness analysis\n'
+            f'Writing Report to {report_file} :compactness analysis\n'
         )
         score = score_subnet(subnet_soln_nodes, up_heats, down_heats, report_fh)
-        report_fh.write('Compactness Score:' + str(score) + '\n')
+        report_fh.write(f'Compactness Score:{score}\n')
 
-        # Permutation test
-        sys.stderr.write(
-            'Running permutation tests... (could take several minutes for '
-            'inputs of hundreds of genes @1000 permutations)\n'
+        sys.stderr.write('Running permutation tests...\n')
+        node_order = diffuser.node_order
+        degree_mode = 'out' if opts.pagerank else 'undirected'
+        perObj = NetBalancedPermuter(
+            network, up_heats, seed=opts.seed, degree_mode=degree_mode
         )
-        perObj = NetBalancedPermuter(network, up_heats)
-        permutedHeats = perObj.permute(opts.permute)
         permuted_scores = []
-
-        for heats in permutedHeats:
-            diffused_heats = diffuser.diffuse(heats)
-            cutoff, perm_score = find_linker_cutoff(
-                heats,
-                down_heats,
-                diffused_heats,
-                down_heats_diffused,
-                opts.size,
+        if opts.permute > 0:
+            h_down_arr = np.fromiter(
+                (float(down_heats_diffused.get(n, 0.0)) for n in node_order),
+                dtype=np.float64,
+                count=len(node_order),
             )
-            permuted_scores.append(perm_score)
+            down_mask = np.fromiter(
+                (n in down_heats for n in node_order),
+                dtype=bool,
+                count=len(node_order),
+            )
+            chunk_size = 128
+            for start in range(0, opts.permute, chunk_size):
+                cur_n = min(chunk_size, opts.permute - start)
+                V_chunk, mask_chunk = perObj.permute_matrix(
+                    cur_n, node_order=node_order
+                )
+                H_chunk = diffuser.diffuse_batch(V_chunk, reverse=False)
+                if opts.alpha is not None:
+                    chunk_scores = _score_batch_at_cutoff(
+                        H_chunk,
+                        h_down_arr,
+                        mask_chunk,
+                        down_mask,
+                        float(opts.alpha),
+                    )
+                else:
+                    _cutoffs, chunk_scores = find_linker_cutoff_batch(
+                        H_chunk, h_down_arr, mask_chunk, down_mask, opts.size
+                    )
+                permuted_scores.extend(float(v) for v in chunk_scores)
 
-        # Write score files
-        with open(output_folder + '/score.txt', 'w') as sig_fh:
-            sig_fh.write(str(alpha_score) + '\n')
+        with open(os.path.join(output_folder, 'score.txt'), 'w') as sig_fh:
+            sig_fh.write(f'{alpha_score}\n')
 
-        with open(output_folder + '/permuted_scores.txt', 'w') as sig_fh:
-            for val in sorted(permuted_scores, reverse=True):
-                sig_fh.write(str(val) + '\n')
+        sorted_perm = sorted(permuted_scores, reverse=True)
+        with open(
+            os.path.join(output_folder, 'permuted_scores.txt'), 'w'
+        ) as sig_fh:
+            for val in sorted_perm:
+                sig_fh.write(f'{val}\n')
 
-        # Calculate p-value
-        no_gte = 0.0
-
-        for val in sorted(permuted_scores, reverse=True):
-            if val >= alpha_score:
-                no_gte += 1
-            else:
-                break
-
-        pval = (no_gte + 1) / (opts.permute + 1)
+        no_gte = sum(1 for val in sorted_perm if val >= alpha_score)
+        pval = (no_gte + 1.0) / (opts.permute + 1.0)
         sys.stderr.write(
-            'Writing Report to ' + report_file + ' :empirical p-value...\n'
+            f'Writing Report to {report_file} :empirical p-value...\n'
         )
         report_fh.write(
-            'P-value: '
-            + str(pval)
-            + ' (with '
-            + str(opts.permute)
-            + ' random permutations)\n'
+            f'P-value: {pval} (with {opts.permute} random permutations)\n'
         )
 
 

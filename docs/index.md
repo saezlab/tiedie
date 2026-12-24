@@ -16,7 +16,7 @@ Evan O. Paull, Daniel Carlin and Joshua M. Stuart (UC Santa Cruz)
 
 ## Requirements
 
-- Python >= 3.9
+- Python >= 3.10
 - numpy >= 1.20
 - scipy >= 1.0
 - networkx >= 2.0
@@ -150,7 +150,7 @@ Figure 4: http://www.nature.com/nature/journal/v499/n7456/full/nature12222.html
 
 ## License
 
-GPL-3.0-or-later
+BSD-3-Clause
 
 ## Contact
 

@@ -1,180 +1,237 @@
-from array import array
+from pathlib import Path
+from collections.abc import Mapping
 
+import numpy as np
 from scipy.sparse import coo_matrix
+from scipy.special import ive
 from scipy.sparse.linalg import expm
 
 
 class ScipyKernel:
-    """On-the-fly heat diffusion kernel using scipy matrix exponentiation."""
+    """On-the-fly heat diffusion kernel using Chebyshev Laplacian propagation."""
 
-    def __init__(self, network_file):
-        """Input:
+    def __init__(self, network_file, time=0.1):
+        """Build a sparse graph Laplacian for heat diffusion.
 
-            network_file - a tab-delimited file in .sif network format:
-            <source> <interaction> <target>
-
-        Returns:
-            Kernel object.
-
+        Args:
+            network_file: Path to a tab-delimited ``.sif`` network file
+                (``<source> <interaction> <target>``), or a pre-parsed
+                network dict mapping ``source -> iterable of (interaction, target)``.
+            time: Diffusion time parameter ``t`` (default: ``0.1``).
         """
+        self.time = float(time)
+        self._kernel = None
 
-        self.labels = {}
-        # The number of rows and columns for each kernel
-        self.ncols = {}
-        self.nrows = {}
+        if isinstance(network_file, Mapping):
+            edges, nodes, degrees = self._from_network_dict(network_file)
+        else:
+            edges, nodes, degrees = self.parse_net(network_file)
 
-        # parse the network, build indexes
-        edges, nodes, node_out_degrees = self.parse_net(network_file)
-        num_nodes = len(nodes)
-        node_order = list(nodes)
-        index2node = {}
-        node2index = {}
-        for i in range(0, num_nodes):
-            index2node[i] = node_order[i]
-            node2index[node_order[i]] = i
+        node_order = sorted(nodes)
+        num_nodes = len(node_order)
+        index2node = dict(enumerate(node_order))
+        node2index = {node: idx for idx, node in enumerate(node_order)}
 
-        # construct the diagonals
-        # SCIPY uses row and column indexes to build the matrix
-        # row and columns are just indexes: the data column stores
-        # the actual entries of the matrix
-        row = array('i')
-        col = array('i')
-        data = array('f')
-        # build the diagonals, including the out-degree
-        for i in range(0, num_nodes):
-            # diag entries: out degree
-            degree = 0
-            if index2node[i] in node_out_degrees:
-                degree = node_out_degrees[index2node[i]]
-            # append to the end
-            # array object: first argument is the index, the second is the data value
-            # append the out-degree to the data array
-            data.insert(len(data), degree)
-            # build the diagonals
-            row.insert(len(row), i)
-            col.insert(len(col), i)
+        # Assemble undirected graph Laplacian L = D - A in O(N + E) using float64
+        num_entries = num_nodes + len(edges)
+        row = np.empty(num_entries, dtype=np.int32)
+        col = np.empty(num_entries, dtype=np.int32)
+        data = np.empty(num_entries, dtype=np.float64)
 
-        # add off-diagonal edges
-        for i in range(0, num_nodes):
-            for j in range(0, num_nodes):
-                if i == j:
-                    continue
-                if (index2node[i], index2node[j]) not in edges:
-                    continue
-                # append index to i-th row, j-th column
-                row.insert(len(row), i)
-                col.insert(len(col), j)
-                # -1 for laplacian: i.e. the negative of the adjacency matrix
-                data.insert(len(data), -1)
+        diag_idx = np.arange(num_nodes, dtype=np.int32)
+        row[:num_nodes] = diag_idx
+        col[:num_nodes] = diag_idx
+        deg_arr = np.fromiter(
+            (float(degrees.get(node, 0)) for node in node_order),
+            dtype=np.float64,
+            count=num_nodes,
+        )
+        data[:num_nodes] = deg_arr
 
-        # Build the graph laplacian: the CSC matrix provides a sparse matrix format
-        # that can be exponentiated efficiently
-        L = coo_matrix((data, (row, col)), shape=(num_nodes, num_nodes)).tocsc()
-        time_T = -0.1
-        self.laplacian = L
+        offset = num_nodes
+        lam_max = 0.0
+        for u, v in edges:
+            ui = node2index[u]
+            vi = node2index[v]
+            row[offset] = ui
+            col[offset] = vi
+            data[offset] = -1.0
+            offset += 1
+            # Anderson-Morley (1985) provable upper bound: lambda_max(L) <= max_{u~v}(d_u + d_v)
+            pair_deg = deg_arr[ui] + deg_arr[vi]
+            if pair_deg > lam_max:
+                lam_max = pair_deg
+
+        L_coo = coo_matrix(
+            (data, (row, col)),
+            shape=(num_nodes, num_nodes),
+            dtype=np.float64,
+        )
+        self.laplacian = L_coo.tocsc()
+        self._laplacian_csr = L_coo.tocsr()
+        self._lam_max = float(lam_max)
         self.index2node = index2node
-        # this is the matrix exponentiation calculation.
-        # Uses the Pade approximiation for accurate approximation. Computationally expensive.
-        # O(n^2), n= # of features, in memory as well.
-        self.kernel = expm(time_T * L)
+        self.node2index = node2index
         self.labels = node_order
+        self.node_order = node_order
+        self.nrows = num_nodes
+        self.ncols = num_nodes
 
-        # self.print_laplacian()
+    @property
+    def kernel(self):
+        """Lazily materialize the full matrix exponential ``expm(-t * L)``."""
+        if self._kernel is None:
+            self._kernel = expm(-self.time * self.laplacian)
+        return self._kernel
+
+    @kernel.setter
+    def kernel(self, value):
+        self._kernel = value
 
     def get_labels(self):
-        """Return the set of all node/gene labels used by this kernel object"""
-        # all_labels = set()
-        # for label in self.labels:
-        all_labels = set(self.labels)
-
-        return all_labels
+        """Return the set of all node/gene labels used by this kernel object."""
+        return set(self.labels)
 
     def print_laplacian(self):
-        """Debug function"""
+        """Print non-zero Laplacian entries for debugging."""
         cx = self.laplacian.tocoo()
         for i, j, v in zip(cx.row, cx.col, cx.data):
             a = self.index2node[i]
             b = self.index2node[j]
             print('\t'.join([a, b, str(v)]))
 
+    @staticmethod
+    def _from_network_dict(network):
+        """Build undirected simple-graph edges, nodes, and degrees from a parsed dict."""
+        edges = set()
+        nodes = set()
+        degrees = {}
+        for source, targets in network.items():
+            nodes.add(source)
+            for _interaction, target in targets:
+                nodes.add(target)
+                if source == target:
+                    continue
+                if (source, target) in edges:
+                    continue
+                edges.add((source, target))
+                edges.add((target, source))
+                degrees[source] = degrees.get(source, 0) + 1
+                degrees[target] = degrees.get(target, 0) + 1
+        return edges, nodes, degrees
+
     def parse_net(self, network):
-        """Parse .sif network, using just the first and third columns
-        to build an undirected graph. Store the node out-degrees
-        in an index while we're at it.
+        """Parse a ``.sif`` network into undirected edges, nodes, and degrees.
+
+        Self-loops and duplicate edges are ignored for Laplacian construction,
+        while nodes appearing only in self-loops are still retained in ``nodes``
+        with degree 0.
         """
         edges = set()
         nodes = set()
         degrees = {}
-        for line in open(network):
-            parts = line.rstrip().split('\t')
-            source = parts[0]
-            target = parts[2]
+        with open(Path(network)) as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                parts = stripped.split('\t')
+                if len(parts) < 3:
+                    continue
+                source = parts[0]
+                target = parts[2]
+                nodes.add(source)
+                nodes.add(target)
 
-            # if inputing a multi-graph, skip this
-            if (source, target) in edges:
-                continue
+                if source == target or (source, target) in edges:
+                    continue
 
-            edges.add((source, target))
-            edges.add((target, source))
-            nodes.add(source)
-            nodes.add(target)
-
-            if source not in degrees:
-                degrees[source] = 0
-            if target not in degrees:
-                degrees[target] = 0
-
-            degrees[source] += 1
-            degrees[target] += 1
+                edges.add((source, target))
+                edges.add((target, source))
+                degrees[source] = degrees.get(source, 0) + 1
+                degrees[target] = degrees.get(target, 0) + 1
 
         return (edges, nodes, degrees)
 
-    def kernel_multiply_one(self, vector):
-        """Multiply the specified kernel by the supplied input heat vector.
+    def _chebyshev_coeffs(self, tol=1e-14):
+        """Compute exact scaled Chebyshev coefficients for ``exp(-t * L)``."""
+        z = 0.5 * self.time * self._lam_max
+        K = 1
+        while 2.0 * float(ive(K, z)) > tol:
+            K = int(K * 1.5) + 4
+        ks = np.arange(K + 1)
+        coeffs = np.asarray(ive(ks, z), dtype=np.float64)
+        coeffs[1:] *= 2.0 * ((-1.0) ** ks[1:])
+        nonzero = np.flatnonzero(np.abs(coeffs) > tol * 0.1)
+        last = int(nonzero[-1]) if nonzero.size else 0
+        return coeffs[: last + 1]
 
-        Input:
-            vector: A hash mapping gene labels to floating point values
-            kernel: a single index for a specific kernel
+    def diffuse_batch(self, vectors, reverse=False, chunk_size=64):
+        """Diffuse one or more heat vectors aligned to ``self.node_order``.
+
+        Uses a cache-tiled Chebyshev polynomial expansion with scaled modified
+        Bessel coefficients (``scipy.special.ive``) over the provable spectral
+        interval ``[0, lam_max]``, converging to machine precision in
+        ``O(sqrt(t * lam_max))`` sparse matrix-vector products.
+
+        Args:
+            vectors: 1D ``(N,)`` or 2D ``(N, B)`` array of input heats.
+            reverse: Unused for symmetric undirected Laplacian; kept for API
+                consistency with directed diffusers.
+            chunk_size: Number of columns propagated per cache-tiled block.
 
         Returns:
-            A hash of diffused heats, indexed by the same names as the
-            input vector
+            Diffused float64 array of the same shape as ``vectors``.
         """
-        # Have to convert to ordered array format for the input vector
-        array = []
-        for label in self.labels:
-            # Input heats may not actually be in the network.
-            # Check and initialize to zero if not
-            if label in vector:
-                array.append(vector[label])
-            else:
-                array.append(0)
+        V = np.asarray(vectors, dtype=np.float64)
+        if (
+            V.size == 0
+            or self.nrows == 0
+            or self._lam_max <= 0.0
+            or self.time == 0.0
+        ):
+            return V.copy()
 
-        # take the dot product
-        value = self.kernel * array
+        if self._kernel is not None:
+            K = self._kernel.T if reverse else self._kernel
+            return np.asarray(K @ V, dtype=np.float64)
 
-        # Convert back to a hash and return diffused heats
-        return_vec = {}
-        idx = 0
-        for label in self.labels:
-            return_vec[label] = float(value[idx])
-            idx += 1
+        was_1d = V.ndim == 1
+        V2 = V[:, None] if was_1d else V
+        coeffs = self._chebyshev_coeffs()
+        order = len(coeffs) - 1
+        inv_a = 2.0 / self._lam_max
+        L_csr = self._laplacian_csr
 
-        return return_vec
+        n, b = V2.shape
+        out = np.empty((n, b), dtype=np.float64)
+        step = max(1, int(chunk_size))
+
+        for start in range(0, b, step):
+            end = min(start + step, b)
+            T0 = np.ascontiguousarray(V2[:, start:end], dtype=np.float64)
+            res = coeffs[0] * T0
+            if order >= 1:
+                T1 = inv_a * (L_csr @ T0) - T0
+                res += coeffs[1] * T1
+                for k in range(2, order + 1):
+                    T2 = (2.0 * inv_a) * (L_csr @ T1) - 2.0 * T1 - T0
+                    res += coeffs[k] * T2
+                    T0, T1 = T1, T2
+            out[:, start:end] = res
+
+        return out[:, 0] if was_1d else out
+
+    def kernel_multiply_one(self, vector, reverse=False):
+        """Multiply the diffusion operator by the supplied input heat dict."""
+        arr = np.fromiter(
+            (float(vector.get(label, 0.0)) for label in self.labels),
+            dtype=np.float64,
+            count=self.nrows,
+        )
+        diffused = self.diffuse_batch(arr, reverse=reverse)
+        return {label: float(val) for label, val in zip(self.labels, diffused)}
 
     def diffuse(self, vector, reverse=False):
-        """Diffuse input heats over the set of kernels, add to this object
-
-        Input:
-            {'gene1': float(heat1)
-             'gene2' : float(heat2)
-              ...
-            }
-
-        Returns:
-            Diffused heat vector
-        """
-
-        diffused_vector = self.kernel_multiply_one(vector)
-
-        return diffused_vector
+        """Diffuse input heats over the graph Laplacian."""
+        return self.kernel_multiply_one(vector, reverse=reverse)

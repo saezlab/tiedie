@@ -158,7 +158,9 @@ class ActivityScores:
             adj_pvals = _bh_fdr([p for _c, _s, p in raw_results])
             effective = [
                 (c, s, adj_p)
-                for (c, s, _p), adj_p in zip(raw_results, adj_pvals)
+                for (c, s, _p), adj_p in zip(
+                    raw_results, adj_pvals, strict=True
+                )
             ]
         else:
             effective = raw_results

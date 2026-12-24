@@ -95,7 +95,7 @@ class ScipyKernel:
     def print_laplacian(self):
         """Print non-zero Laplacian entries for debugging."""
         cx = self.laplacian.tocoo()
-        for i, j, v in zip(cx.row, cx.col, cx.data):
+        for i, j, v in zip(cx.row, cx.col, cx.data, strict=True):
             a = self.index2node[i]
             b = self.index2node[j]
             print('\t'.join([a, b, str(v)]))
@@ -230,7 +230,10 @@ class ScipyKernel:
             count=self.nrows,
         )
         diffused = self.diffuse_batch(arr, reverse=reverse)
-        return {label: float(val) for label, val in zip(self.labels, diffused)}
+        return {
+            label: float(val)
+            for label, val in zip(self.labels, diffused, strict=True)
+        }
 
     def diffuse(self, vector, reverse=False):
         """Diffuse input heats over the graph Laplacian."""

@@ -25,7 +25,8 @@ def _naive_gsea(mr: ActivityScores, pos: set[str], neg: set[str]) -> float:
     if n_hits == 0 or n_miss <= 0:
         return 0.0
     weights = [
-        (abs(sc) ** mr.p) if h else 0.0 for sc, h in zip(mr.scores, is_hit)
+        (abs(sc) ** mr.p) if h else 0.0
+        for sc, h in zip(mr.scores, is_hit, strict=True)
     ]
     nr = sum(weights)
     if nr == 0.0:
@@ -33,7 +34,7 @@ def _naive_gsea(mr: ActivityScores, pos: set[str], neg: set[str]) -> float:
     rs = 0.0
     mx = 0.0
     mn = 0.0
-    for h, w in zip(is_hit, weights):
+    for h, w in zip(is_hit, weights, strict=True):
         rs += (w / nr) if h else (-1.0 / n_miss)
         mx = max(mx, rs)
         mn = min(mn, rs)

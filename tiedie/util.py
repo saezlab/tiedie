@@ -898,7 +898,7 @@ def connected_subnets(network, subnet_nodes, seed_sets=None):
     )
 
     components = [set() for _ in range(n_comp)]
-    for node, cid in zip(ordered_nodes, comp_labels):
+    for node, cid in zip(ordered_nodes, comp_labels, strict=True):
         components[int(cid)].add(node)
 
     if seed_sets is not None:

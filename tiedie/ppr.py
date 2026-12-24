@@ -161,7 +161,10 @@ class PprDiffuser:
             arr = np.zeros(self.num_nodes, dtype=np.float64)
 
         result = self.diffuse_batch(arr, reverse=reverse)
-        return {label: float(val) for label, val in zip(self.labels, result)}
+        return {
+            label: float(val)
+            for label, val in zip(self.labels, result, strict=True)
+        }
 
     def diffuse(self, p_vector, reverse=False):
         """Diffuse an input heat dict using Personalized PageRank."""

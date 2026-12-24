@@ -16,7 +16,7 @@ Evan O. Paull, Daniel Carlin and Joshua M. Stuart (UC Santa Cruz)
 
 ## Requirements
 
-- Python >= 3.9
+- Python >= 3.10
 - numpy >= 1.20
 - scipy >= 1.0
 - networkx >= 2.0

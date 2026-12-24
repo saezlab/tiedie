@@ -182,7 +182,7 @@ class NetBalancedPermuter:
         orig = list(block)
         shuffled = list(orig)
         self.rng.shuffle(shuffled)
-        return dict(zip(orig, shuffled))
+        return dict(zip(orig, shuffled, strict=True))
 
     def permute_one(self):
         """Generate one degree-matched permutation of input node heats."""
@@ -190,7 +190,7 @@ class NetBalancedPermuter:
         for block, heats in self._active_blocks:
             k = len(heats)
             chosen_idx = self.rng.choice(len(block), size=k, replace=False)
-            for idx, heat in zip(chosen_idx, heats):
+            for idx, heat in zip(chosen_idx, heats, strict=True):
                 permuted_scores[block[int(idx)]] = float(heat)
         return permuted_scores
 

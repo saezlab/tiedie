@@ -159,7 +159,10 @@ class Kernel:
         )
         value = op @ arr
 
-        return {label: float(val) for label, val in zip(out_labels, value)}
+        return {
+            label: float(val)
+            for label, val in zip(out_labels, value, strict=True)
+        }
 
     def add_vectors(self, vector_list):
         """Sum a list of dict heat vectors element-wise."""

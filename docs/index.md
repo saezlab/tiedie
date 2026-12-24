@@ -150,7 +150,7 @@ Figure 4: http://www.nature.com/nature/journal/v499/n7456/full/nature12222.html
 
 ## License
 
-GPL-3.0-or-later
+BSD-3-Clause
 
 ## Contact
 

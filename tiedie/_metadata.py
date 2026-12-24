@@ -14,4 +14,4 @@ except importlib.metadata.PackageNotFoundError:
     __version__ = _FALLBACK_VERSION
 
 __author__ = 'Evan O. Paull'
-__license__ = 'GPL-3.0-or-later'
+__license__ = 'BSD-3-Clause'
